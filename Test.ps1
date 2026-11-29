@@ -24,6 +24,8 @@ try {
         Check $errors.Count 0 "PS 5.1 syntax: $name"
     }
     Add-Type -Path @((Join-Path $PSScriptRoot 'Scheduler.cs'), (Join-Path $PSScriptRoot 'WindowsActivity.cs')) -ErrorAction Stop
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+    Add-Type -Path (Join-Path $PSScriptRoot 'TrayIcon.cs') -ReferencedAssemblies @('System.dll','System.Drawing.dll') -ErrorAction Stop
     . (Join-Path $PSScriptRoot 'Settings.ps1')
     $a = Spec 'https://a.example/' 120
     $b = Spec 'https://b.example/' 60
@@ -137,6 +139,61 @@ try {
     $cfg = Read-RcwSettings $path
     Check $cfg.Pages[0].Minutes 30 'v1 migrated'
     Check $cfg.Pages[1].Minutes 0 'v1 disabled row retained'
+    # Native image-loader tests use only generated files in the test temp directory.
+    $iconDir = Join-Path $temp 'icons'
+    [void][IO.Directory]::CreateDirectory($iconDir)
+    Check ($null -eq [RoundCheckWebpage.TrayIconSource]::Read($iconDir)) $true 'missing image permits fallback'
+    $pngPath = Join-Path $iconDir 'Icon.png'
+    $rawPath = Join-Path $iconDir 'Icon'
+    $bmp = [System.Drawing.Bitmap]::new(128,64,[System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::Transparent)
+            $g.FillRectangle([System.Drawing.Brushes]::Red, 16, 0, 96, 64)
+        } finally { $g.Dispose() }
+        $bmp.Save($pngPath,[System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bmp.Dispose() }
+    [IO.File]::Copy($pngPath,$rawPath)
+    $source = [RoundCheckWebpage.TrayIconSource]::Read($iconDir)
+    Check $source.FileName 'Icon.png' 'PNG takes priority over extensionless file'
+    # Rename/delete before creating icons; tests that source is cached and file not locked.
+    [IO.File]::Move($pngPath,(Join-Path $iconDir 'original.png'))
+    foreach ($size in @(16,24,32,48,64)) {
+        $icon = $source.CreateIcon($size)
+        try {
+            Check $icon.Width $size "icon width $size"
+            Check $icon.Height $size "icon height $size"
+            $render = $icon.ToBitmap()
+            try {
+                Check ($render.GetPixel(0,0).A) 0 "transparent outer padding $size"
+                Check ($render.GetPixel(0,[int]($size/2)).A) 0 "transparent source area $size"
+                Check ($render.GetPixel([int]($size/2),[int]($size/2)).A) 255 "opaque center $size"
+                Check ($render.GetPixel([int]($size/2),[int]($size/2)).R -ge 240) $true "red center preserved $size"
+            } finally { $render.Dispose() }
+        } finally { $icon.Dispose() }
+    }
+    $source = [RoundCheckWebpage.TrayIconSource]::Read($iconDir)
+    Check $source.FileName 'Icon' 'extensionless PNG recognized'
+    $icon = $source.CreateIcon(32)
+    try {
+        Check $icon.Width 32 'extensionless PNG decoded'
+        $icoPath = Join-Path $iconDir 'Icon.ico'
+        $stream = [IO.File]::Create($icoPath)
+        try { $icon.Save($stream) } finally { $stream.Dispose() }
+    } finally { $icon.Dispose() }
+    $nativeIcon = [RoundCheckWebpage.TrayIconSource]::Read($iconDir)
+    Check $nativeIcon.FileName 'Icon.ico' 'native ICO priority'
+    $icon = $nativeIcon.CreateIcon(32)
+    try { Check $icon.Width 32 'native ICO decodes' } finally { $icon.Dispose() }
+    [IO.File]::Delete($icoPath)
+    [IO.File]::WriteAllText($rawPath,'not an image')
+    $broken = [RoundCheckWebpage.TrayIconSource]::Read($iconDir)
+    Reject { $broken.CreateIcon(32) } 'broken image rejected'
+    [IO.File]::Delete($rawPath)
+    Check ($null -eq [RoundCheckWebpage.TrayIconSource]::Read($iconDir)) $true 'deleted image permits fallback'
+    $preferred = [RoundCheckWebpage.TrayIconSource]::PreferredSize()
+    Check ($preferred -ge 16 -and $preferred -le 256) $true 'native tray size in supported range'
     $native = [RoundCheckWebpage.WindowsActivity]::new()
     $sample = $native.Sample(5)
     Write-Host "Native probe: $($sample.State); idle ms=$($sample.IdleMs) (interpret in current desktop; not a lock/sleep test)"

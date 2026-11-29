@@ -1,4 +1,4 @@
-﻿# RoundCheckWebpage v3.0.0
+﻿# RoundCheckWebpage v3.0.1
 # Windows PowerShell 5.1 / .NET Framework / WinForms / Win32 API
 # Source-only, no EXE, no AutoHotkey dependency.
 Set-StrictMode -Version 2.0
@@ -13,6 +13,10 @@ $script:LockOwned = $false
 $script:AppContext = $null
 $script:Tray = $null
 $script:TrayMenu = $null
+$script:CustomIcon = $null
+$script:IconSource = $null
+$script:IconSize = 0
+$script:LastIconDpiCheck = -5000L
 $script:PulseTimer = $null
 $script:Settings = $null
 $script:Schedule = $null
@@ -156,6 +160,61 @@ function Get-Presence {
     $script:Presence = $sample.State
     return $sample.Active
 }
+function Get-FallbackTrayIcon {
+    if ($script:Paused) { return [System.Drawing.SystemIcons]::Warning }
+    if ($script:Presence -eq 'Active') { return [System.Drawing.SystemIcons]::Application }
+    return [System.Drawing.SystemIcons]::Information
+}
+function Get-DisplayedTrayIcon {
+    if ($null -ne $script:CustomIcon) { return $script:CustomIcon }
+    return (Get-FallbackTrayIcon)
+}
+function Set-TrayImage {
+    param($Source, [int]$Size)
+    # Create the replacement completely before swapping; failure leaves current icon untouched.
+    $candidate = $null
+    try {
+        if ($null -ne $Source) { $candidate = $Source.CreateIcon($Size) }
+        $shown = if ($null -ne $candidate) { $candidate } else { Get-FallbackTrayIcon }
+        $script:Tray.Icon = $shown
+    } catch {
+        if ($null -ne $candidate) { $candidate.Dispose() }
+        throw
+    }
+    $previous = $script:CustomIcon
+    $script:CustomIcon = $candidate
+    $script:IconSource = $Source
+    $script:IconSize = $Size
+    if ($null -ne $previous) { $previous.Dispose() }
+}
+function Reload-TrayImage {
+    param([bool]$Notify = $false)
+    try {
+        $source = [RoundCheckWebpage.TrayIconSource]::Read($script:Root)
+        $size = [RoundCheckWebpage.TrayIconSource]::PreferredSize()
+        Set-TrayImage $source $size
+    } catch { Show-TrayError '图标加载失败（保留原图标）' $_.Exception.Message; return }
+    if ($Notify) {
+        $message = if ($null -ne $source) { "已加载 $($source.FileName)；计时未改变。" } else { '未找到 Icon 图片，已恢复系统备用图标；计时未改变。' }
+        try { $script:Tray.ShowBalloonTip(2500, '图标已更新', $message, [System.Windows.Forms.ToolTipIcon]::Info) } catch { }
+    }
+}
+function Update-TrayIconDpi {
+    if ($null -eq $script:IconSource) { return }
+    $now = Get-NowMs
+    if (($now - $script:LastIconDpiCheck) -lt 5000L) { return }
+    $script:LastIconDpiCheck = $now
+    $size = [RoundCheckWebpage.TrayIconSource]::PreferredSize()
+    if ($size -eq $script:IconSize) { return }
+    try {
+        # Use the cached bytes, never implicitly read a changed file during a DPI change.
+        Set-TrayImage $script:IconSource $size
+    } catch {
+        # Retry only on a new target size or an explicit reload, not every timer tick.
+        $script:IconSize = $size
+        Show-TrayError '图标 DPI 更新失败（保留原图标）' $_.Exception.Message
+    }
+}
 function Update-TrayUi {
     if ($null -eq $script:Tray) { return }
     $status = if ($script:Paused) { '手动暂停' } else {
@@ -172,7 +231,7 @@ function Update-TrayUi {
     if ($script:StatusItem.Text -ne $summary) { $script:StatusItem.Text = $summary }
     $pauseText = if ($script:Paused) { '恢复定时打开' } else { '暂停定时打开' }
     if ($script:PauseItem.Text -ne $pauseText) { $script:PauseItem.Text = $pauseText }
-    $icon = if ($script:Paused) { [System.Drawing.SystemIcons]::Warning } elseif ($script:Presence -eq 'Active') { [System.Drawing.SystemIcons]::Application } else { [System.Drawing.SystemIcons]::Information }
+    $icon = Get-DisplayedTrayIcon
     if ($script:Tray.Icon -ne $icon) { $script:Tray.Icon = $icon }
     $tip = "RoundCheckWebpage | $status | $count URL | $due due"
     if ($tip.Length -gt 63) { $tip = $tip.Substring(0,63) }
@@ -244,6 +303,7 @@ function Start-TrayApp {
     [void]$script:TrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $script:ReloadItem = $script:TrayMenu.Items.Add('重新读取 Configuration.json')
     $script:EditItem = $script:TrayMenu.Items.Add('用记事本编辑 Configuration.json')
+    $script:IconReloadItem = $script:TrayMenu.Items.Add('重新加载图标')
     [void]$script:TrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $script:ExitItem = $script:TrayMenu.Items.Add('退出 RoundCheckWebpage')
     $script:Tray = New-Object System.Windows.Forms.NotifyIcon
@@ -280,6 +340,7 @@ function Start-TrayApp {
             if ($null -ne $proc) { $proc.Dispose() }
         } catch { Show-TrayError '打开配置文件失败' $_.Exception.Message }
     })
+    $script:IconReloadItem.add_Click({ Reload-TrayImage $true })
     $script:ExitItem.add_Click({ $script:AppContext.ExitThread() })
     $script:PulseTimer = New-Object System.Windows.Forms.Timer
     $script:PulseTimer.Interval = 500
@@ -288,6 +349,7 @@ function Start-TrayApp {
             if ($script:StopRequest.WaitOne(0)) { $script:AppContext.ExitThread(); return }
             $active = Get-Presence
             if ($active -and -not $script:Paused -and $script:Schedule.DueCount((Get-NowMs)) -gt 0) { Invoke-OpenPages }
+            Update-TrayIconDpi
             Update-TrayUi
             $script:LastPulseError = ''
         } catch {
@@ -298,6 +360,7 @@ function Start-TrayApp {
             try { Update-TrayUi } catch { }
         }
     })
+    Reload-TrayImage
     $script:Tray.Visible = $true
     Stop-LegacyInSameFolder
     if ($script:DpiStatus -ne 'PerMonitorV2') { Show-TrayError 'DPI 警告' "Per-Monitor V2 未启用：$script:DpiStatus。" }
@@ -313,9 +376,10 @@ try {
     . (Join-Path $script:Root 'Settings.ps1')
     Import-RcwLegacyConfig $script:ConfigPath
     $script:Settings = Read-RcwSettings $script:ConfigPath
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+    Add-Type -Path (Join-Path $script:Root 'TrayIcon.cs') -ReferencedAssemblies @('System.dll','System.Drawing.dll') -ErrorAction Stop
     Acquire-SingleInstance
     Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
     Start-TrayApp
 }
 catch {
@@ -325,7 +389,7 @@ catch {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [void][System.Windows.Forms.MessageBox]::Show(
             "RoundCheckWebpage 启动失败：`r`n`r`n" + $_.Exception.Message + "`r`n`r`n详情：_Logs\error.log",
-            'RoundCheckWebpage v3.0.0',
+            'RoundCheckWebpage v3.0.1',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error)
     }
@@ -338,6 +402,10 @@ finally {
     if ($null -ne $script:Tray) {
         try { $script:Tray.Visible = $false; $script:Tray.Dispose() } catch { }
     }
+    if ($null -ne $script:CustomIcon) {
+        try { $script:CustomIcon.Dispose() } catch { }
+    }
+    $script:IconSource = $null
     if ($null -ne $script:TrayMenu) {
         try { $script:TrayMenu.Dispose() } catch { }
     }

@@ -1,4 +1,4 @@
-﻿# RoundCheckWebpage v3.0.0 - transient, CreateNoWindow launcher.
+﻿# RoundCheckWebpage v3.0.1 - transient, CreateNoWindow launcher.
 # The resident PowerShell process has no attached console window.
 $ErrorActionPreference = 'Stop'
 
@@ -10,7 +10,7 @@ try {
 
     # Catch PowerShell syntax errors before creating an invisible child process.
     # This uses the built-in PS 5.1 parser, without executing the main program.
-    foreach ($name in @('Scheduler.cs','WindowsActivity.cs','Settings.ps1')) {
+    foreach ($name in @('Scheduler.cs','WindowsActivity.cs','Settings.ps1','TrayIcon.cs')) {
         if (-not [IO.File]::Exists((Join-Path $PSScriptRoot $name))) { throw "找不到程序文件：$name" }
     }
     foreach ($path in @($main, (Join-Path $PSScriptRoot 'Settings.ps1'))) {
