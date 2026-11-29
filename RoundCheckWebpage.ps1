@@ -1,12 +1,11 @@
-﻿# RoundCheckWebpage v2.0.0
+﻿# RoundCheckWebpage v3.0.0
 # Windows PowerShell 5.1 / .NET Framework / WinForms / Win32 API
 # Source-only, no EXE, no AutoHotkey dependency.
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 $script:Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$script:ConfigPath = Join-Path $script:Root 'Configuration.txt'
-$script:LegacyConfigPath = Join-Path $script:Root 'Config.ini'
+$script:ConfigPath = Join-Path $script:Root 'Configuration.json'
 $script:LogPath = Join-Path (Join-Path $script:Root '_Logs') 'error.log'
 $script:RunMutex = $null
 $script:StopRequest = $null
@@ -16,9 +15,11 @@ $script:Tray = $null
 $script:TrayMenu = $null
 $script:PulseTimer = $null
 $script:Settings = $null
-$script:Clock = $null
-$script:NextDueMs = 0L
-$script:LastOpenMs = -5000L
+$script:Schedule = $null
+$script:Activity = $null
+$script:LastManualMs = -5000L
+$script:Presence = 'Unknown'
+$script:LastPulseError = ''
 $script:Opening = $false
 $script:Paused = $false
 $script:DpiStatus = 'Unknown'
@@ -33,150 +34,6 @@ function Write-Diagnostic {
     }
     catch {
         # Logging is best-effort; UI errors also notify the user.
-    }
-}
-
-function Parse-Boolean {
-    param([string]$Value, [string]$Name)
-    if ($Value -ieq 'true' -or $Value -eq '1') { return $true }
-    if ($Value -ieq 'false' -or $Value -eq '0') { return $false }
-    throw "$Name 必须填写 true 或 false（收到 '$Value'）。"
-}
-
-function Test-WebUrl {
-    param([string]$Url, [string]$Description)
-    $uri = $null
-    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri) -or
-        ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') -or
-        [string]::IsNullOrWhiteSpace($uri.Host)) {
-        throw "$Description 不是有效的 http:// 或 https:// 完整网址：$Url"
-    }
-}
-
-function Convert-LegacyConfig {
-    # One-time conversion if Configuration.txt is absent and v1 Config.ini is present.
-    # Never overwrite an existing Configuration.txt; never modify the old Config.ini.
-    if ([System.IO.File]::Exists($script:ConfigPath)) { return }
-    if (-not [System.IO.File]::Exists($script:LegacyConfigPath)) {
-        throw "找不到 Configuration.txt。请将它放在 Main.cmd 同一目录。"
-    }
-
-    $validKeys = @('IntervalMinutes', 'OpenOnStart', 'Url1Enabled', 'Url1', 'Url2Enabled', 'Url2')
-    $values = @{}
-    $lineNo = 0
-    foreach ($raw in (Get-Content -LiteralPath $script:LegacyConfigPath -Encoding UTF8 -ErrorAction Stop)) {
-        $lineNo++
-        $line = $raw.Trim()
-        if ($line.Length -eq 0 -or $line.StartsWith(';') -or $line.StartsWith('#')) { continue }
-        $equalAt = $line.IndexOf('=')
-        if ($equalAt -lt 1) { throw "旧 Config.ini 第 $lineNo 行不是 Key=Value 格式。" }
-        $key = $line.Substring(0, $equalAt).Trim()
-        $value = $line.Substring($equalAt + 1).Trim()
-        if ($validKeys -notcontains $key) { throw "旧 Config.ini 第 $lineNo 行包含未知字段：$key。" }
-        if ($values.ContainsKey($key)) { throw "旧 Config.ini 第 $lineNo 行重复定义 $key。" }
-        $values[$key] = $value
-    }
-    foreach ($key in $validKeys) {
-        if (-not $values.ContainsKey($key)) { throw "旧 Config.ini 缺少字段：$key。" }
-    }
-    $minutes = 0
-    if (-not [int]::TryParse($values['IntervalMinutes'], [ref]$minutes) -or
-        $minutes -lt 1 -or $minutes -gt 43200) {
-        throw '旧 Config.ini 的 IntervalMinutes 必须为 1 至 43200 的整数。'
-    }
-    $startAtLaunch = Parse-Boolean $values['OpenOnStart'] '旧 OpenOnStart'
-    $enabled1 = Parse-Boolean $values['Url1Enabled'] '旧 Url1Enabled'
-    $enabled2 = Parse-Boolean $values['Url2Enabled'] '旧 Url2Enabled'
-    Test-WebUrl $values['Url1'] '旧 Url1'
-    Test-WebUrl $values['Url2'] '旧 Url2'
-    if (-not $enabled1 -and -not $enabled2) {
-        throw '旧 Config.ini 未启用任何 URL，无法迁移。'
-    }
-
-    $lines = New-Object 'System.Collections.Generic.List[string]'
-    $lines.Add('# RoundCheckWebpage v2.0.0：自动从同目录旧 Config.ini 迁移')
-    $lines.Add('# 每行一个网址。行首 # 或 ; 表示暂不打开。')
-    $lines.Add('IntervalMinutes=' + $minutes)
-    $lines.Add('OpenOnStart=' + $startAtLaunch.ToString().ToLowerInvariant())
-    $lines.Add('')
-    foreach ($suffix in @('1', '2')) {
-        $url = [string]$values['Url' + $suffix]
-        $enabled = if ($suffix -eq '1') { $enabled1 } else { $enabled2 }
-        if ($enabled) { $lines.Add($url) }
-        else { $lines.Add('# ' + $url) }
-    }
-
-    $tempPath = $script:ConfigPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
-    try {
-        [System.IO.File]::WriteAllLines($tempPath, $lines.ToArray(), ([System.Text.UTF8Encoding]::new($true)))
-        try {
-            [System.IO.File]::Move($tempPath, $script:ConfigPath)
-        }
-        catch {
-            # Concurrent launch may have completed migration first; prefer the file it created.
-            if (-not [System.IO.File]::Exists($script:ConfigPath)) { throw }
-        }
-    }
-    finally {
-        if ([System.IO.File]::Exists($tempPath)) {
-            try { [System.IO.File]::Delete($tempPath) } catch { }
-        }
-    }
-}
-
-function Read-Settings {
-    param([string]$Path)
-    if (-not [System.IO.File]::Exists($Path)) {
-        throw "找不到配置文件：$Path。"
-    }
-
-    $minutes = $null
-    $onStart = $true
-    $seenOnStart = $false
-    $urls = New-Object 'System.Collections.Generic.List[string]'
-    $lineNumber = 0
-    foreach ($rawLine in (Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop)) {
-        $lineNumber++
-        $line = $rawLine.Trim()
-        if ($line.Length -eq 0 -or $line.StartsWith('#') -or $line.StartsWith(';')) { continue }
-
-        if ($line -match '^https?://') {
-            Test-WebUrl $line "Configuration.txt 第 $lineNumber 行"
-            $urls.Add($line)
-            continue
-        }
-
-        $equalAt = $line.IndexOf('=')
-        if ($equalAt -lt 1) {
-            throw "Configuration.txt 第 $lineNumber 行无效。请写完整 http(s):// 网址，或 IntervalMinutes=数字。"
-        }
-        $key = $line.Substring(0, $equalAt).Trim()
-        $value = $line.Substring($equalAt + 1).Trim()
-        if ($key -ieq 'IntervalMinutes') {
-            if ($null -ne $minutes) { throw "Configuration.txt 第 $lineNumber 行重复定义 IntervalMinutes。" }
-            $parsed = 0
-            if (-not [int]::TryParse($value, [ref]$parsed) -or $parsed -lt 1 -or $parsed -gt 43200) {
-                throw "Configuration.txt 第 $lineNumber 行 IntervalMinutes 必须是 1 至 43200 的整数分钟。"
-            }
-            $minutes = $parsed
-        }
-        elseif ($key -ieq 'OpenOnStart') {
-            if ($seenOnStart) { throw "Configuration.txt 第 $lineNumber 行重复定义 OpenOnStart。" }
-            $onStart = Parse-Boolean $value 'OpenOnStart'
-            $seenOnStart = $true
-        }
-        else {
-            throw "Configuration.txt 第 $lineNumber 行包含未知字段 '$key'。网址请直接一行写一个，无需 URL= 前缀。"
-        }
-    }
-
-    if ($null -eq $minutes) { throw 'Configuration.txt 缺少 IntervalMinutes=分钟数。' }
-    if ($urls.Count -eq 0) { throw 'Configuration.txt 没有任何启用的网址，请至少写一行 http(s):// URL。' }
-    return [pscustomobject]@{
-        IntervalMinutes = [int]$minutes
-        IntervalMs      = ([long]$minutes * 60000L)
-        OpenOnStart      = [bool]$onStart
-        Urls             = $urls.ToArray()
     }
 }
 
@@ -280,20 +137,6 @@ function Stop-LegacyInSameFolder {
     }
 }
 
-function Reset-NextDue {
-    $script:NextDueMs = [long]$script:Clock.ElapsedMilliseconds + [long]$script:Settings.IntervalMs
-}
-
-function Update-TrayUi {
-    if ($null -eq $script:Tray) { return }
-    $status = if ($script:Paused) { '已暂停' } else { '运行中' }
-    $num = $script:Settings.Urls.Count
-    $script:StatusItem.Text = "状态：$status；$($script:Settings.IntervalMinutes) 分钟；$num 个网址"
-    $script:PauseItem.Text = if ($script:Paused) { '恢复定时打开' } else { '暂停定时打开' }
-    $script:Tray.Icon = if ($script:Paused) { [System.Drawing.SystemIcons]::Warning } else { [System.Drawing.SystemIcons]::Application }
-    $script:Tray.Text = "RoundCheckWebpage | $status | $($script:Settings.IntervalMinutes) min | $num URL"
-}
-
 function Show-TrayError {
     param([string]$Summary, [string]$Details)
     Write-Diagnostic ($Summary + ' | ' + $Details)
@@ -307,84 +150,125 @@ function Show-TrayError {
     }
 }
 
+function Get-NowMs { return [RoundCheckWebpage.WindowsActivity]::NowMs() }
+function Get-Presence {
+    $sample = $script:Activity.Sample($script:Settings.IdleMinutes)
+    $script:Presence = $sample.State
+    return $sample.Active
+}
+function Update-TrayUi {
+    if ($null -eq $script:Tray) { return }
+    $status = if ($script:Paused) { '手动暂停' } else {
+        switch ($script:Presence) {
+            'Active' { '运行中' }
+            'Idle' { '自动休眠' }
+            'Locked' { '桌面不可用' }
+            default { '活动状态未知' }
+        }
+    }
+    $count = $script:Schedule.EnabledCount
+    $due = $script:Schedule.DueCount((Get-NowMs))
+    $summary = "状态：$status | 启用 $count | 到期 $due"
+    if ($script:StatusItem.Text -ne $summary) { $script:StatusItem.Text = $summary }
+    $pauseText = if ($script:Paused) { '恢复定时打开' } else { '暂停定时打开' }
+    if ($script:PauseItem.Text -ne $pauseText) { $script:PauseItem.Text = $pauseText }
+    $icon = if ($script:Paused) { [System.Drawing.SystemIcons]::Warning } elseif ($script:Presence -eq 'Active') { [System.Drawing.SystemIcons]::Application } else { [System.Drawing.SystemIcons]::Information }
+    if ($script:Tray.Icon -ne $icon) { $script:Tray.Icon = $icon }
+    $tip = "RoundCheckWebpage | $status | $count URL | $due due"
+    if ($tip.Length -gt 63) { $tip = $tip.Substring(0,63) }
+    if ($script:Tray.Text -ne $tip) { $script:Tray.Text = $tip }
+    $script:RunNowItem.Enabled = ($count -gt 0)
+}
+function Update-PageMenu {
+    $items = $script:PageMenu.DropDownItems
+    # Clear() alone does not dispose the old ToolStripItem objects.
+    while ($items.Count -gt 0) { $item = $items[0]; $items.RemoveAt(0); $item.Dispose() }
+    $now = Get-NowMs
+    $index = 0
+    foreach ($page in $script:Schedule.Pages) {
+        $index++
+        $label = if ($page.Spec.Minutes -eq 0) { '禁用' }
+        elseif ($page.DueMs -le $now) { '已到期 / 待打开' }
+        else { '剩余 ' + [Math]::Ceiling(($page.DueMs - $now) / 60000.0) + ' min' }
+        $url = $page.Spec.Url
+        if ($url.Length -gt 90) { $url = $url.Substring(0,87) + '...' }
+        $item = $items.Add("$index. [$label] $url")
+        $item.ToolTipText = $page.Spec.Url
+        $item.Enabled = $false
+    }
+    if ($items.Count -eq 0) { $item = $items.Add('没有网页'); $item.Enabled = $false }
+}
 function Invoke-OpenPages {
-    param([string]$Reason, [bool]$IgnoreCooldown = $false)
-    if ($script:Opening) { return $false }
-    $now = [long]$script:Clock.ElapsedMilliseconds
-    if (-not $IgnoreCooldown -and (($now - $script:LastOpenMs) -lt 2000L)) { return $false }
+    param([bool]$Manual = $false)
+    if ($script:Opening) { return }
+    if ($Manual) {
+        $now = Get-NowMs
+        if (($now - $script:LastManualMs) -lt 2000L) { return }
+        $script:LastManualMs = $now
+    }
     $script:Opening = $true
-    $script:LastOpenMs = $now
     try {
+        $active = Get-Presence
+        # Manual actions remain allowed while manually paused, as in v2.
+        $targets = $script:Schedule.Select((Get-NowMs), $active, $script:Paused, $Manual)
         $errors = New-Object 'System.Collections.Generic.List[string]'
-        foreach ($url in $script:Settings.Urls) {
+        foreach ($page in $targets) {
+            if ($script:StopRequest.WaitOne(0)) { $script:AppContext.ExitThread(); break }
+            if (-not $Manual -and ($script:Paused -or -not (Get-Presence))) { break }
             try {
-                # URLs are sent through the Windows shell to the default browser.
                 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-                $startInfo.FileName = $url
+                $startInfo.FileName = $page.Spec.Url
                 $startInfo.UseShellExecute = $true
                 $process = [System.Diagnostics.Process]::Start($startInfo)
                 if ($null -ne $process) { $process.Dispose() }
-            }
-            catch { $errors.Add("$url ： $($_.Exception.Message)") }
+            } catch { $errors.Add("$($page.Spec.Url) ： $($_.Exception.Message)") }
+            finally { $script:Schedule.Complete($page, (Get-NowMs)) }
         }
         if ($errors.Count -gt 0) { Show-TrayError '部分网址打开失败' ($errors -join ' | ') }
-        return $true
-    }
-    finally { $script:Opening = $false }
+    } finally { $script:Opening = $false; Update-TrayUi }
 }
-
 function Start-TrayApp {
-    $script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:Activity = [RoundCheckWebpage.WindowsActivity]::new()
+    $script:Schedule = [RoundCheckWebpage.Scheduler]::new($script:Settings.Pages, (Get-NowMs), $script:Settings.OpenOnStart, $null)
     $script:AppContext = New-Object System.Windows.Forms.ApplicationContext
     $script:TrayMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $script:StatusItem = $script:TrayMenu.Items.Add('状态：启动中')
     $script:StatusItem.Enabled = $false
+    $script:PageMenu = $script:TrayMenu.Items.Add('各网页计时状态')
+    $script:PageMenu.add_DropDownOpening({ try { Update-PageMenu } catch { Show-TrayError '读取计时状态失败' $_.Exception.Message } })
+    # A placeholder makes the submenu accessible before its first opening.
+    [void]$script:PageMenu.DropDownItems.Add('读取中')
     [void]$script:TrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-    $script:RunNowItem = $script:TrayMenu.Items.Add('立即打开全部网址')
+    $script:RunNowItem = $script:TrayMenu.Items.Add('立即打开全部启用网址')
     $script:PauseItem = $script:TrayMenu.Items.Add('暂停定时打开')
     [void]$script:TrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-    $script:ReloadItem = $script:TrayMenu.Items.Add('重新读取 Configuration.txt')
-    $script:EditItem = $script:TrayMenu.Items.Add('用记事本编辑 Configuration.txt')
+    $script:ReloadItem = $script:TrayMenu.Items.Add('重新读取 Configuration.json')
+    $script:EditItem = $script:TrayMenu.Items.Add('用记事本编辑 Configuration.json')
     [void]$script:TrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $script:ExitItem = $script:TrayMenu.Items.Add('退出 RoundCheckWebpage')
-
     $script:Tray = New-Object System.Windows.Forms.NotifyIcon
     $script:Tray.ContextMenuStrip = $script:TrayMenu
+    [void](Get-Presence)
     Update-TrayUi
-
-    $script:RunNowItem.add_Click({
-        try {
-            if (Invoke-OpenPages 'Manual') {
-                if (-not $script:Paused) { Reset-NextDue }
-            }
-        }
-        catch { Show-TrayError '手动打开网页失败' $_.Exception.Message }
-    })
-    $script:Tray.add_DoubleClick({
-        try {
-            if (Invoke-OpenPages 'ManualDoubleClick') {
-                if (-not $script:Paused) { Reset-NextDue }
-            }
-        }
-        catch { Show-TrayError '双击打开网页失败' $_.Exception.Message }
-    })
+    $script:RunNowItem.add_Click({ try { Invoke-OpenPages $true } catch { Show-TrayError '手动打开网页失败' $_.Exception.Message } })
+    $script:Tray.add_DoubleClick({ try { Invoke-OpenPages $true } catch { Show-TrayError '双击打开网页失败' $_.Exception.Message } })
     $script:PauseItem.add_Click({
         try {
             $script:Paused = -not $script:Paused
-            if (-not $script:Paused) { Reset-NextDue }
+            if (-not $script:Paused) { $script:Schedule.Reset((Get-NowMs)) }
             Update-TrayUi
-        }
-        catch { Show-TrayError '暂停或恢复失败' $_.Exception.Message }
+        } catch { Show-TrayError '暂停或恢复失败' $_.Exception.Message }
     })
     $script:ReloadItem.add_Click({
         try {
-            $newSettings = Read-Settings $script:ConfigPath
-            $script:Settings = $newSettings # All-or-nothing assignment after validation.
-            Reset-NextDue
+            $newSettings = Read-RcwSettings $script:ConfigPath
+            $newSchedule = [RoundCheckWebpage.Scheduler]::new($newSettings.Pages, (Get-NowMs), $false, $script:Schedule)
+            # Both objects constructed successfully before replacement; invalid JSON changes nothing.
+            $script:Settings = $newSettings
+            $script:Schedule = $newSchedule
             Update-TrayUi
-            $script:Tray.ShowBalloonTip(2500, '配置已更新', '下一轮从当前时刻重新计时，不会立即打开。', [System.Windows.Forms.ToolTipIcon]::Info)
-        }
-        catch { Show-TrayError '配置更新失败（继续使用原设置）' $_.Exception.Message }
+            $script:Tray.ShowBalloonTip(2500, '配置已更新', '未变更的计时保留；新建或变更周期的网页重新计时。', [System.Windows.Forms.ToolTipIcon]::Info)
+        } catch { Show-TrayError '配置更新失败（继续使用原设置）' $_.Exception.Message }
     })
     $script:EditItem.add_Click({
         try {
@@ -394,46 +278,41 @@ function Start-TrayApp {
             $startInfo.UseShellExecute = $true
             $proc = [System.Diagnostics.Process]::Start($startInfo)
             if ($null -ne $proc) { $proc.Dispose() }
-        }
-        catch { Show-TrayError '打开配置文件失败' $_.Exception.Message }
+        } catch { Show-TrayError '打开配置文件失败' $_.Exception.Message }
     })
     $script:ExitItem.add_Click({ $script:AppContext.ExitThread() })
-
     $script:PulseTimer = New-Object System.Windows.Forms.Timer
     $script:PulseTimer.Interval = 500
     $script:PulseTimer.add_Tick({
         try {
-            if ($script:StopRequest.WaitOne(0)) {
-                $script:AppContext.ExitThread()
-                return
-            }
-            if ($script:Paused) { return }
-            if ($script:Clock.ElapsedMilliseconds -ge $script:NextDueMs) {
-                # Reset after this batch completes, never queue a burst after sleep or slow browsers.
-                try { [void](Invoke-OpenPages 'Timer') }
-                finally { Reset-NextDue }
-            }
+            if ($script:StopRequest.WaitOne(0)) { $script:AppContext.ExitThread(); return }
+            $active = Get-Presence
+            if ($active -and -not $script:Paused -and $script:Schedule.DueCount((Get-NowMs)) -gt 0) { Invoke-OpenPages }
+            Update-TrayUi
+            $script:LastPulseError = ''
+        } catch {
+            # A persistent native/API failure must not generate two notifications per second.
+            $message = $_.Exception.Message
+            $script:Presence = 'Unknown'
+            if ($script:LastPulseError -ne $message) { $script:LastPulseError = $message; Show-TrayError '定时检查失败' $message }
+            try { Update-TrayUi } catch { }
         }
-        catch { Show-TrayError '定时打开网页失败' $_.Exception.Message }
     })
-
     $script:Tray.Visible = $true
-    # Only retire a same-folder v1 instance after our tray UI is constructed.
     Stop-LegacyInSameFolder
-    if ($script:DpiStatus -ne 'PerMonitorV2') {
-        Show-TrayError 'DPI 警告' "Per-Monitor V2 未启用：$script:DpiStatus。"
-    }
-    if ($script:Settings.OpenOnStart) { [void](Invoke-OpenPages 'Startup' $true) }
-    Reset-NextDue
+    if ($script:DpiStatus -ne 'PerMonitorV2') { Show-TrayError 'DPI 警告' "Per-Monitor V2 未启用：$script:DpiStatus。" }
+    # Run first tick via the message loop, including startup when inactive (held until activity).
     $script:PulseTimer.Start()
     [System.Windows.Forms.Application]::Run($script:AppContext)
 }
-
 try {
     $script:DpiStatus = Enable-PerMonitorV2Dpi
     # Check configuration BEFORE asking an existing good instance to exit.
-    Convert-LegacyConfig
-    $script:Settings = Read-Settings $script:ConfigPath
+    $sources = @((Join-Path $script:Root 'Scheduler.cs'), (Join-Path $script:Root 'WindowsActivity.cs'))
+    Add-Type -Path $sources -ErrorAction Stop
+    . (Join-Path $script:Root 'Settings.ps1')
+    Import-RcwLegacyConfig $script:ConfigPath
+    $script:Settings = Read-RcwSettings $script:ConfigPath
     Acquire-SingleInstance
     Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
     Add-Type -AssemblyName System.Drawing -ErrorAction Stop
@@ -446,7 +325,7 @@ catch {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [void][System.Windows.Forms.MessageBox]::Show(
             "RoundCheckWebpage 启动失败：`r`n`r`n" + $_.Exception.Message + "`r`n`r`n详情：_Logs\error.log",
-            'RoundCheckWebpage v2.0.0',
+            'RoundCheckWebpage v3.0.0',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error)
     }

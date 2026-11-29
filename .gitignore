@@ -1,3 +1,5 @@
 _Logs/*
 !_Logs/.gitkeep
-Configuration.txt.*.tmp
+Configuration.*
+_Logs/
+*.tmp
